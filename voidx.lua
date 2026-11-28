@@ -1,90 +1,61 @@
--- voidx.lua | VOID X | Blox Fruits Auto Farm + Auto Raid + FOV Aim Assist + Key Loop + Race Reroll
--- v5: adds auto race reroll with wanted-race stop and arg capture
+-- voidx.lua | VOID X v6 | Blox Fruits Auto Farm Nearest + Auto Raid (draggable GUI)
+-- Tested target executor: Delta (Android)
+
+local VERSION = "v6"
+
+pcall(function()
+    game:GetService("StarterGui"):SetCore("SendNotification", {
+        Title = "VOID X " .. VERSION, Text = "Script executed", Duration = 5
+    })
+end)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local VirtualUser = game:GetService("VirtualUser")
-local VirtualInputManager = game:GetService("VirtualInputManager")
 local UserInputService = game:GetService("UserInputService")
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 local player = Players.LocalPlayer
 while not player do task.wait() player = Players.LocalPlayer end
-local camera = workspace.CurrentCamera
 
 local env = (getgenv and getgenv()) or _G
 
-for _, name in ipairs({"VOIDX_CLEANUP", "COMBO_CLEANUP", "FOV_CLEANUP", "KEYLOOP_CLEANUP"}) do
-    if env[name] then pcall(env[name]) end
-end
+-- Clean up any previous run (re-execute without rejoining)
+if env.VOIDX_CLEANUP then pcall(env.VOIDX_CLEANUP) end
 local TOKEN = {}
 env.VOIDX_TOKEN = TOKEN
 local function alive() return env.VOIDX_TOKEN == TOKEN end
 
 env.AutoFarmNearest = false
 env.AutoRaid = false
-env.AutoReroll = false
 
--- ============ SETTINGS ============
-local RADIUS = 150
-local RAID_RADIUS = 600
-local HEIGHT = 15
-local AURA_RANGE = 120
-local RAID_TYPE = "Flame"
-local BUY_WITH_FRUIT = false
+-- SETTINGS
+local CFG = {
+    RADIUS = 150,         -- farm search radius (studs)
+    RAID_RADIUS = 700,    -- raid search radius
+    HEIGHT_FARM = 30,     -- hover height while auto farming (adjustable in GUI)
+    HEIGHT_RAID = 40,     -- hover height during raids (adjustable in GUI)
+    AURA_RANGE = 120,     -- kill aura range
+    STUCK_TIMEOUT = 10,   -- seconds before skipping a mob that won't die
+    BUY_WITH_FRUIT = false,
+}
+local RAID_TYPES = {"Flame","Ice","Quake","Light","Dark","Spider","Rumble","Magma","Buddha","Sand","Phoenix","Dough"}
+local raidIndex = 1
 
-local AIM = {
-    Radius = 120,
-    Thickness = 2,
-    Color = Color3.fromRGB(150, 60, 255),
-    LockedColor = Color3.fromRGB(0, 255, 140),
-    FollowMouse = false,
-    TargetPart = "Head",
-    Smoothness = 0.25,
-    TeamCheck = true,
-    WallCheck = true,
-    MaxDistance = 1000,
-    TargetNPCs = true,
-    TargetPlayers = false,
-    HoldKey = Enum.UserInputType.MouseButton2,
-    AimToggleKey = Enum.KeyCode.RightControl,
-    CircleToggleKey = Enum.KeyCode.RightShift,
-}
-local LOOP = {
-    Key = Enum.KeyCode.L,
-    Sequence = {"One", "Z", "X", "C", "Two", "Z", "Three", "Z", "X"},
-    HoldTime = 0.05,
-    KeyDelay = 0.15,
-    LoopDelay = 0.30,
-}
-local REROLL = {
-    WantedRaces = {"Ghoul", "Cyborg"},  -- stops when your race matches any of these
-    Args = nil,                         -- filled by "Capture Reroll", or set manually e.g. {"YourRemoteArg", "Reroll"}
-    Delay = 2.0,                        -- seconds between rerolls
-    Cost = 3000,                        -- fragments per reroll; 0 disables the fragment check
-}
-env.VOIDX_AIM = AIM
-env.VOIDX_LOOP = LOOP
-env.VOIDX_REROLL = REROLL
-
--- ============ STATE ============
-local statusText = "Idle"
-local rerollText = ""
+local statusText = "Loading..."
 local function setStatus(s) statusText = s end
-local function setRerollStatus(s) rerollText = s end
 
-local target
-local aimOn, loopOn, circleOn = false, false, true
-local rmbHeld = false
-local lockedTarget
-local connections = {}
-local refreshers = {}
-local circle, ring
-local capturing = false
+local target, targetSince
+local blacklist = {}
 
-local function track(c) table.insert(connections, c) return c end
-local function syncAll() for _, r in ipairs(refreshers) do r() end end
+local function safe(name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        setStatus("Err: " .. name)
+        warn("[VOID X] " .. name .. ": " .. tostring(err))
+    end
+end
 
 -- ============ GUI ============
 local PURPLE = Color3.fromRGB(150, 60, 255)
@@ -101,12 +72,11 @@ gui.IgnoreGuiInset = true
 gui.DisplayOrder = 999999
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local function parentGui(g)
+local function safeParent(g)
     local tries = {
-        function() if gethui then g.Parent = gethui() end end,
-        function() if syn and syn.protect_gui then syn.protect_gui(g) end g.Parent = game:GetService("CoreGui") end,
-        function() g.Parent = game:GetService("CoreGui") end,
         function() g.Parent = player:WaitForChild("PlayerGui", 10) end,
+        function() if gethui then g.Parent = gethui() end end,
+        function() g.Parent = game:GetService("CoreGui") end,
     }
     for _, fn in ipairs(tries) do
         pcall(fn)
@@ -114,15 +84,32 @@ local function parentGui(g)
     end
     return false
 end
+if not safeParent(gui) then warn("[VOID X] Could not parent GUI.") end
 
-if not parentGui(gui) then warn("[VOID X] Could not parent GUI.") end
+local function getRoot(m) return m and m:FindFirstChild("HumanoidRootPart") end
 
-local FULL_H = 372
+local function clearBV()
+    local r = getRoot(player.Character)
+    local bv = r and r:FindFirstChild("VOIDX_BV")
+    if bv then bv:Destroy() end
+end
 
+env.VOIDX_CLEANUP = function()
+    env.VOIDX_TOKEN = nil
+    env.AutoFarmNearest = false
+    env.AutoRaid = false
+    for _, k in ipairs({"VOIDX_HB", "VOIDX_ST", "VOIDX_IDLE"}) do
+        if env[k] then pcall(function() env[k]:Disconnect() end) end
+    end
+    pcall(clearBV)
+    pcall(function() gui:Destroy() end)
+end
+
+local FULL_H = 275
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.new(0, 200, 0, FULL_H)
-main.Position = UDim2.new(0, 20, 0.15, 0)
+main.Size = UDim2.new(0, 210, 0, FULL_H)
+main.Position = UDim2.new(0, 20, 0.25, 0)
 main.BackgroundColor3 = BLACK
 main.BorderSizePixel = 0
 main.Active = true
@@ -141,26 +128,31 @@ title.Parent = main
 Instance.new("UICorner", title).CornerRadius = UDim.new(0, 10)
 
 local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -44, 1, 0)
+titleLabel.Size = UDim2.new(1, -80, 1, 0)
 titleLabel.Position = UDim2.new(0, 12, 0, 0)
 titleLabel.BackgroundTransparency = 1
 titleLabel.Font = Enum.Font.GothamBlack
 titleLabel.TextSize = 16
 titleLabel.TextColor3 = PINK
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.Text = "VOID X v5"
+titleLabel.Text = "VOID X " .. VERSION
 titleLabel.Parent = title
 
-local minBtn = Instance.new("TextButton")
-minBtn.Size = UDim2.new(0, 28, 0, 24)
-minBtn.Position = UDim2.new(1, -34, 0, 5)
-minBtn.BackgroundColor3 = BLACK
-minBtn.TextColor3 = PURPLE
-minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 16
-minBtn.Text = "-"
-minBtn.Parent = title
-Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+local function titleButton(text, xOffset, color)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, 28, 0, 24)
+    b.Position = UDim2.new(1, xOffset, 0, 5)
+    b.BackgroundColor3 = BLACK
+    b.TextColor3 = color
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 16
+    b.Text = text
+    b.Parent = title
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    return b
+end
+local minBtn = titleButton("-", -66, PURPLE)
+local closeBtn = titleButton("X", -34, RED)
 
 local body = Instance.new("Frame")
 body.Name = "Body"
@@ -170,110 +162,116 @@ body.BackgroundTransparency = 1
 body.Parent = main
 
 local layout = Instance.new("UIListLayout", body)
-layout.Padding = UDim.new(0, 6)
+layout.Padding = UDim.new(0, 8)
 layout.SortOrder = Enum.SortOrder.LayoutOrder
 
-local function makeToggle(text, order, get, set)
+local function makeToggle(text, flag, order)
     local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 36)
+    btn.Size = UDim2.new(1, 0, 0, 40)
     btn.LayoutOrder = order
     btn.BackgroundColor3 = PANEL
+    btn.TextColor3 = RED
     btn.Font = Enum.Font.GothamBold
     btn.TextSize = 14
+    btn.Text = text .. ": OFF"
     btn.Parent = body
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
     local s = Instance.new("UIStroke", btn)
+    s.Color = RED
     s.Thickness = 1
-
-    local function refresh()
-        local on = get()
+    btn.MouseButton1Click:Connect(function()
+        env[flag] = not env[flag]
+        local on = env[flag]
         btn.Text = text .. ": " .. (on and "ON" or "OFF")
         btn.TextColor3 = on and GREEN or RED
         s.Color = on and GREEN or RED
-    end
-    refresh()
-    table.insert(refreshers, refresh)
-
-    btn.MouseButton1Click:Connect(function()
-        set(not get())
-        syncAll()
+        if not on then
+            target = nil
+            if not (env.AutoFarmNearest or env.AutoRaid) then
+                setStatus("Idle")
+                pcall(clearBV)
+            end
+        end
     end)
 end
+makeToggle("AutoFarm", "AutoFarmNearest", 1)
+makeToggle("AutoRaid", "AutoRaid", 2)
 
-local function makeActionButton(text, order, onClick)
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(1, 0, 0, 30)
-    btn.LayoutOrder = order
-    btn.BackgroundColor3 = PANEL
-    btn.TextColor3 = PURPLE
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 13
-    btn.Text = text
-    btn.Parent = body
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
-    local s = Instance.new("UIStroke", btn)
-    s.Color = PURPLE
-    s.Thickness = 1
-    btn.MouseButton1Click:Connect(function() onClick(btn) end)
-    return btn
-end
-
-local function idleIfNothingOn()
-    if not (env.AutoFarmNearest or env.AutoRaid) then setStatus("Idle") end
-end
-
-makeToggle("AutoFarm", 1,
-    function() return env.AutoFarmNearest end,
-    function(v) env.AutoFarmNearest = v if not v then target = nil idleIfNothingOn() end end)
-
-makeToggle("AutoRaid", 2,
-    function() return env.AutoRaid end,
-    function(v) env.AutoRaid = v if not v then target = nil idleIfNothingOn() end end)
-
-makeToggle("Aim Assist", 3,
-    function() return aimOn end,
-    function(v) aimOn = v end)
-
-makeToggle("Key Loop", 4,
-    function() return loopOn end,
-    function(v) loopOn = v end)
-
-makeToggle("FOV Circle", 5,
-    function() return circleOn end,
-    function(v) circleOn = v end)
-
-makeToggle("Race Reroll", 6,
-    function() return env.AutoReroll end,
-    function(v)
-        env.AutoReroll = v
-        if not v then setRerollStatus("") end
-    end)
-
-local captureBtn = makeActionButton("Capture Reroll", 7, function(btn)
-    if not (hookmetamethod and getnamecallmethod) then
-        setRerollStatus("Capture needs hookmetamethod")
-        return
-    end
-    capturing = true
-    btn.Text = "Reroll once by hand..."
-    setRerollStatus("Waiting for a manual reroll")
+-- Raid type cycler
+local raidBtn = Instance.new("TextButton")
+raidBtn.Size = UDim2.new(1, 0, 0, 34)
+raidBtn.LayoutOrder = 3
+raidBtn.BackgroundColor3 = PANEL
+raidBtn.TextColor3 = PURPLE
+raidBtn.Font = Enum.Font.GothamBold
+raidBtn.TextSize = 13
+raidBtn.Text = "Raid: " .. RAID_TYPES[raidIndex] .. " (tap to change)"
+raidBtn.Parent = body
+Instance.new("UICorner", raidBtn).CornerRadius = UDim.new(0, 8)
+raidBtn.MouseButton1Click:Connect(function()
+    raidIndex = raidIndex % #RAID_TYPES + 1
+    raidBtn.Text = "Raid: " .. RAID_TYPES[raidIndex] .. " (tap to change)"
 end)
 
+-- Height control row: [-]  Height farm/raid  [+]
+local heightRow = Instance.new("Frame")
+heightRow.Size = UDim2.new(1, 0, 0, 34)
+heightRow.LayoutOrder = 4
+heightRow.BackgroundTransparency = 1
+heightRow.Parent = body
+
+local function heightButton(text, xScale, xOffset)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, 40, 1, 0)
+    b.Position = UDim2.new(xScale, xOffset, 0, 0)
+    b.BackgroundColor3 = PANEL
+    b.TextColor3 = PINK
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 18
+    b.Text = text
+    b.Parent = heightRow
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+    return b
+end
+local hMinus = heightButton("-", 0, 0)
+local hPlus = heightButton("+", 1, -40)
+
+local heightLabel = Instance.new("TextLabel")
+heightLabel.Size = UDim2.new(1, -90, 1, 0)
+heightLabel.Position = UDim2.new(0, 45, 0, 0)
+heightLabel.BackgroundTransparency = 1
+heightLabel.Font = Enum.Font.GothamBold
+heightLabel.TextSize = 12
+heightLabel.TextColor3 = Color3.fromRGB(190, 170, 255)
+heightLabel.Parent = heightRow
+
+local function refreshHeight()
+    heightLabel.Text = "Height " .. CFG.HEIGHT_FARM .. " / " .. CFG.HEIGHT_RAID
+end
+refreshHeight()
+
+local function changeHeight(delta)
+    CFG.HEIGHT_FARM = math.clamp(CFG.HEIGHT_FARM + delta, 10, 80)
+    CFG.HEIGHT_RAID = math.clamp(CFG.HEIGHT_RAID + delta, 10, 90)
+    refreshHeight()
+end
+hMinus.MouseButton1Click:Connect(function() changeHeight(-5) end)
+hPlus.MouseButton1Click:Connect(function() changeHeight(5) end)
+
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, 0, 0, 52)
-statusLabel.LayoutOrder = 8
+statusLabel.Size = UDim2.new(1, 0, 0, 40)
+statusLabel.LayoutOrder = 5
 statusLabel.BackgroundTransparency = 1
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 12
 statusLabel.TextColor3 = Color3.fromRGB(190, 170, 255)
 statusLabel.TextWrapped = true
-statusLabel.TextYAlignment = Enum.TextYAlignment.Top
 statusLabel.Text = "Loading..."
 statusLabel.Parent = body
 
 task.spawn(function()
     while alive() and gui.Parent do
-        statusLabel.Text = statusText .. (rerollText ~= "" and ("\n" .. rerollText) or "")
+        statusLabel.Text = statusText
         task.wait(0.3)
     end
 end)
@@ -283,9 +281,13 @@ minBtn.MouseButton1Click:Connect(function()
     minimized = not minimized
     body.Visible = not minimized
     minBtn.Text = minimized and "+" or "-"
-    main.Size = minimized and UDim2.new(0, 200, 0, 34) or UDim2.new(0, 200, 0, FULL_H)
+    main.Size = minimized and UDim2.new(0, 210, 0, 34) or UDim2.new(0, 210, 0, FULL_H)
+end)
+closeBtn.MouseButton1Click:Connect(function()
+    if env.VOIDX_CLEANUP then env.VOIDX_CLEANUP() end
 end)
 
+-- Dragging (title bar, mouse + touch)
 local dragging, dragStart, startPos, dragInput
 title.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
@@ -304,195 +306,21 @@ title.InputChanged:Connect(function(input)
         dragInput = input
     end
 end)
-track(UserInputService.InputChanged:Connect(function(input)
+UserInputService.InputChanged:Connect(function(input)
     if dragging and input == dragInput then
         local d = input.Position - dragStart
         main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
     end
-end))
-
-print("[VOID X] GUI loaded.")
-
--- ============ FOV CIRCLE ============
-local circleGui
-if Drawing and Drawing.new then
-    circle = Drawing.new("Circle")
-    circle.NumSides = 64
-    circle.ZIndex = 999
-else
-    circleGui = Instance.new("ScreenGui")
-    circleGui.Name = "VOIDXCircle"
-    circleGui.ResetOnSpawn = false
-    circleGui.IgnoreGuiInset = true
-    circleGui.DisplayOrder = 999998
-    parentGui(circleGui)
-    ring = Instance.new("Frame")
-    ring.AnchorPoint = Vector2.new(0.5, 0.5)
-    ring.BackgroundTransparency = 1
-    ring.BorderSizePixel = 0
-    ring.Parent = circleGui
-    Instance.new("UICorner", ring).CornerRadius = UDim.new(1, 0)
-    Instance.new("UIStroke", ring).Name = "Stroke"
-end
-
-local function screenPoint()
-    if AIM.FollowMouse and not UserInputService.TouchEnabled then
-        return UserInputService:GetMouseLocation()
-    end
-    local vp = camera.ViewportSize
-    return Vector2.new(vp.X / 2, vp.Y / 2)
-end
-
-local function drawCircle(pos, color)
-    if circle then
-        circle.Visible = circleOn
-        circle.Position = pos
-        circle.Radius = AIM.Radius
-        circle.Thickness = AIM.Thickness
-        circle.Color = color
-        circle.Filled = false
-        circle.Transparency = 1
-    else
-        ring.Visible = circleOn
-        ring.Position = UDim2.fromOffset(pos.X, pos.Y)
-        ring.Size = UDim2.fromOffset(AIM.Radius * 2, AIM.Radius * 2)
-        local st = ring:FindFirstChild("Stroke")
-        st.Color = color
-        st.Thickness = AIM.Thickness
-    end
-end
-
--- ============ AIM TARGETING ============
-local function isVisible(part, model)
-    local origin = camera.CFrame.Position
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {player.Character, model}
-    params.IgnoreWater = true
-    return workspace:Raycast(origin, part.Position - origin, params) == nil
-end
-
-local function candidateModels()
-    local list = {}
-    if AIM.TargetPlayers then
-        for _, p in ipairs(Players:GetPlayers()) do
-            if p ~= player and p.Character then
-                if not (AIM.TeamCheck and p.Team ~= nil and p.Team == player.Team) then
-                    table.insert(list, p.Character)
-                end
-            end
-        end
-    end
-    if AIM.TargetNPCs then
-        local enemies = workspace:FindFirstChild("Enemies")
-        if enemies then
-            for _, m in ipairs(enemies:GetChildren()) do table.insert(list, m) end
-        end
-    end
-    return list
-end
-
-local function getAimTarget(center)
-    local myRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-    if not myRoot then return nil end
-    local best, bestDist = nil, AIM.Radius
-    for _, model in ipairs(candidateModels()) do
-        local hum = model:FindFirstChildOfClass("Humanoid")
-        local part = model:FindFirstChild(AIM.TargetPart) or model:FindFirstChild("HumanoidRootPart")
-        if hum and hum.Health > 0 and part
-            and (part.Position - myRoot.Position).Magnitude <= AIM.MaxDistance then
-            local sp, onScreen = camera:WorldToScreenPoint(part.Position)
-            if onScreen then
-                local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                if d <= bestDist and (not AIM.WallCheck or isVisible(part, model)) then
-                    best, bestDist = part, d
-                end
-            end
-        end
-    end
-    return best
-end
-
-track(RunService.RenderStepped:Connect(function()
-    if not alive() then return end
-    camera = workspace.CurrentCamera
-    local center = screenPoint()
-    lockedTarget = nil
-    if aimOn or rmbHeld then
-        lockedTarget = getAimTarget(center)
-        if lockedTarget then
-            local goal = CFrame.new(camera.CFrame.Position, lockedTarget.Position)
-            camera.CFrame = camera.CFrame:Lerp(goal, math.clamp(AIM.Smoothness, 0.01, 1))
-        end
-    end
-    drawCircle(center, lockedTarget and AIM.LockedColor or AIM.Color)
-end))
-
--- ============ KEY LOOP ============
-local function pressKey(keyName)
-    local code = Enum.KeyCode[keyName]
-    if not code then return end
-    local ok = pcall(function()
-        VirtualInputManager:SendKeyEvent(true, code, false, game)
-        task.wait(LOOP.HoldTime)
-        VirtualInputManager:SendKeyEvent(false, code, false, game)
-    end)
-    if not ok and keypress and keyrelease then
-        pcall(function()
-            keypress(code.Value)
-            task.wait(LOOP.HoldTime)
-            keyrelease(code.Value)
-        end)
-    end
-end
-
-task.spawn(function()
-    while alive() do
-        if loopOn then
-            for _, key in ipairs(LOOP.Sequence) do
-                if not (alive() and loopOn) then break end
-                pressKey(key)
-                task.wait(LOOP.KeyDelay)
-            end
-            task.wait(LOOP.LoopDelay)
-        else
-            task.wait(0.1)
-        end
-    end
 end)
 
--- ============ KEYBINDS (PC) ============
-track(UserInputService.InputBegan:Connect(function(input, processed)
-    if input.UserInputType == AIM.HoldKey or input.KeyCode == AIM.HoldKey then
-        rmbHeld = true
-    end
-    if processed or UserInputService:GetFocusedTextBox() then return end
-    if input.KeyCode == AIM.CircleToggleKey then
-        circleOn = not circleOn
-    elseif input.KeyCode == AIM.AimToggleKey then
-        aimOn = not aimOn
-    elseif input.KeyCode == LOOP.Key then
-        loopOn = not loopOn
-    else
-        return
-    end
-    syncAll()
-end))
+print("[VOID X " .. VERSION .. "] GUI loaded.")
 
-track(UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == AIM.HoldKey or input.KeyCode == AIM.HoldKey then
-        rmbHeld = false
-    end
-end))
-
--- ============ BLOX FRUITS LOGIC ============
+-- ============ GAME LOGIC ============
 if game.PlaceId ~= 2753915549 and game.PlaceId ~= 4442272183 and game.PlaceId ~= 7449423635 then
-    setStatus("Not Blox Fruits (PlaceId " .. game.PlaceId .. ")")
-    warn("[VOID X] Not a known Blox Fruits place. GUI shown, farming may not work.")
+    warn("[VOID X] Unknown PlaceId " .. game.PlaceId .. ". Farming may not work.")
 end
 
 local CommF, RegisterAttack, RegisterHit
-setStatus("Loading...")
 task.spawn(function()
     pcall(function()
         local remotes = ReplicatedStorage:WaitForChild("Remotes", 10)
@@ -503,17 +331,17 @@ task.spawn(function()
         RegisterAttack = Net:FindFirstChild("RE/RegisterAttack")
         RegisterHit = Net:FindFirstChild("RE/RegisterHit")
     end)
-    if not RegisterAttack or not RegisterHit then
-        warn("[VOID X] Attack remotes not found. Using click fallback only.")
+    if not (RegisterAttack and RegisterHit) then
+        warn("[VOID X] Attack remotes not found. Using tool/click fallback only.")
     end
+    if not CommF then warn("[VOID X] CommF_ not found. Chip buying won't work.") end
     if alive() and statusText == "Loading..." then setStatus("Idle") end
 end)
 
-local function getRoot(m) return m and m:FindFirstChild("HumanoidRootPart") end
-
 local function isAlive(mob)
+    if not (mob and mob.Parent) then return false end
     local hum = mob:FindFirstChildOfClass("Humanoid")
-    return hum and hum.Health > 0 and getRoot(mob)
+    return hum and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead and getRoot(mob)
 end
 
 local function findNearestMob(radius)
@@ -521,8 +349,9 @@ local function findNearestMob(radius)
     local enemies = workspace:FindFirstChild("Enemies")
     if not (myRoot and enemies) then return nil end
     local closest, best = nil, radius
+    local now = os.clock()
     for _, mob in ipairs(enemies:GetChildren()) do
-        if isAlive(mob) then
+        if (not blacklist[mob] or blacklist[mob] < now) and isAlive(mob) then
             local d = (getRoot(mob).Position - myRoot.Position).Magnitude
             if d <= best then closest, best = mob, d end
         end
@@ -543,13 +372,15 @@ local function equipMelee()
 end
 
 local function killAura()
-    local myRoot = getRoot(player.Character)
+    local char = player.Character
+    local myRoot = getRoot(char)
     local enemies = workspace:FindFirstChild("Enemies")
     if not (myRoot and enemies) then return end
+
     if RegisterAttack and RegisterHit then
         local hits, first = {}, nil
         for _, mob in ipairs(enemies:GetChildren()) do
-            if isAlive(mob) and (getRoot(mob).Position - myRoot.Position).Magnitude <= AURA_RANGE then
+            if isAlive(mob) and (getRoot(mob).Position - myRoot.Position).Magnitude <= CFG.AURA_RANGE then
                 first = first or (mob:FindFirstChild("Head") or getRoot(mob))
                 table.insert(hits, {mob, getRoot(mob)})
             end
@@ -561,6 +392,10 @@ local function killAura()
             end)
         end
     end
+
+    -- fallbacks in case the remotes are outdated
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool then pcall(function() tool:Activate() end) end
     pcall(function()
         VirtualUser:CaptureController()
         VirtualUser:Button1Down(Vector2.new(1280, 672))
@@ -568,6 +403,16 @@ local function killAura()
     end)
 end
 
+local function ensureBV(root)
+    if root:FindFirstChild("VOIDX_BV") then return end
+    local bv = Instance.new("BodyVelocity")
+    bv.Name = "VOIDX_BV"
+    bv.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+    bv.Velocity = Vector3.zero
+    bv.Parent = root
+end
+
+-- RAID HELPERS
 local function inRaid()
     local ok, vis = pcall(function() return player.PlayerGui.Main.Timer.Visible end)
     local loc = workspace:FindFirstChild("_WorldOrigin") and workspace._WorldOrigin:FindFirstChild("Locations")
@@ -582,7 +427,7 @@ end
 local function buyChip()
     if not CommF then return end
     pcall(function()
-        if BUY_WITH_FRUIT then
+        if CFG.BUY_WITH_FRUIT then
             for _, t in ipairs(player.Backpack:GetChildren()) do
                 if t:IsA("Tool") and t:FindFirstChild("Fruit") then
                     CommF:InvokeServer("LoadFruit", t.Name)
@@ -590,7 +435,7 @@ local function buyChip()
                 end
             end
         end
-        CommF:InvokeServer("RaidsNpc", "Select", RAID_TYPE)
+        CommF:InvokeServer("RaidsNpc", "Select", RAID_TYPES[raidIndex])
     end)
 end
 
@@ -607,9 +452,10 @@ local function startRaid()
             task.wait(0.4)
             local cd = btn:FindFirstChildOfClass("ClickDetector")
             if cd and fireclickdetector then fireclickdetector(cd) end
-            return
+            return true
         end
     end
+    return false
 end
 
 local function currentIsland()
@@ -621,170 +467,103 @@ local function currentIsland()
     end
 end
 
--- ============ RACE REROLL ============
-local function getRace()
-    local ok, v = pcall(function() return player.Data.Race.Value end)
-    return ok and tostring(v) or nil
-end
-
-local function getFragments()
-    local ok, v = pcall(function() return player.Data.Fragments.Value end)
-    return ok and tonumber(v) or nil
-end
-
-local function raceWanted(race)
-    if not race then return false end
-    race = race:lower()
-    for _, want in ipairs(REROLL.WantedRaces) do
-        if race == want:lower() then return true end
-    end
-    return false
-end
-
--- Records the CommF_ call the game makes during one manual reroll.
--- The hook stays installed after cleanup but does nothing unless capturing is true.
-if hookmetamethod and getnamecallmethod then
-    local oldNamecall
-    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-        if capturing and alive() and self == CommF and getnamecallmethod() == "InvokeServer" then
-            local args = {...}
-            capturing = false
-            REROLL.Args = args
-            local parts = {}
-            for i, a in ipairs(args) do parts[i] = tostring(a) end
-            print("[VOID X] Captured reroll args: " .. table.concat(parts, ", "))
-            task.defer(function()
-                setRerollStatus("Captured: " .. table.concat(parts, ", "))
-                captureBtn.Text = "Capture Reroll"
-            end)
-        end
-        return oldNamecall(self, ...)
-    end)
-end
-
-task.spawn(function()
-    while alive() do
-        task.wait(REROLL.Delay)
-        if env.AutoReroll then
-            pcall(function()
-                local race = getRace()
-                if raceWanted(race) then
-                    env.AutoReroll = false
-                    setRerollStatus("Got " .. tostring(race) .. ", stopped")
-                    syncAll()
-                    return
-                end
-                if not CommF then
-                    setRerollStatus("CommF_ not found")
-                    return
-                end
-                if not REROLL.Args then
-                    env.AutoReroll = false
-                    setRerollStatus("No args: press Capture Reroll")
-                    syncAll()
-                    return
-                end
-                local frags = getFragments()
-                if REROLL.Cost > 0 and frags and frags < REROLL.Cost then
-                    env.AutoReroll = false
-                    setRerollStatus("Out of fragments (" .. frags .. ")")
-                    syncAll()
-                    return
-                end
-                setRerollStatus("Rerolling. Race: " .. tostring(race))
-                CommF:InvokeServer(unpack(REROLL.Args))
-            end)
-        end
-    end
-end)
-
--- ============ MODE LOGIC ============
-local raidActive = false
-
-local function combatMode()
-    if env.AutoRaid then
-        return raidActive and "raid" or nil
-    end
-    if env.AutoFarmNearest then
-        return "farm"
-    end
-    return nil
-end
-
-task.spawn(function()
-    while alive() do
-        local ok, res = pcall(inRaid)
-        raidActive = ok and res and true or false
-        task.wait(0.25)
-    end
-end)
-
+-- Hover loop (target lock, stuck-mob skip, hover height)
 env.VOIDX_HB = RunService.Heartbeat:Connect(function()
     if not alive() then return end
-    local mode = combatMode()
-    if not mode then
+    local myRoot = getRoot(player.Character)
+    if not myRoot then return end
+    if not (env.AutoFarmNearest or env.AutoRaid) then return end
+
+    local raiding = env.AutoRaid and inRaid()
+    if not isAlive(target) then
+        target = findNearestMob(raiding and CFG.RAID_RADIUS or CFG.RADIUS)
+        targetSince = os.clock()
+    elseif os.clock() - targetSince > CFG.STUCK_TIMEOUT then
+        blacklist[target] = os.clock() + 30
         target = nil
         return
     end
 
-    local myRoot = getRoot(player.Character)
-    if not myRoot then return end
-
-    if not (target and target.Parent and isAlive(target)) then
-        target = findNearestMob(mode == "raid" and RAID_RADIUS or RADIUS)
-    end
-
     if target then
         local tRoot = getRoot(target)
-        myRoot.CFrame = CFrame.new(tRoot.Position + Vector3.new(0, HEIGHT, 0), tRoot.Position)
+        local h = raiding and CFG.HEIGHT_RAID or CFG.HEIGHT_FARM
+        ensureBV(myRoot)
+        myRoot.CFrame = CFrame.new(tRoot.Position + Vector3.new(0, h, 0), tRoot.Position)
         myRoot.AssemblyLinearVelocity = Vector3.zero
-        if mode == "farm" then
-            setStatus("Killing: " .. target.Name)
-        end
-    elseif mode == "farm" then
-        setStatus("Searching for mobs...")
+        setStatus("Killing: " .. target.Name)
+    else
+        clearBV()
+        if env.AutoFarmNearest and not env.AutoRaid then setStatus("Searching for mobs...") end
     end
 end)
 
+-- Noclip while active
+env.VOIDX_ST = RunService.Stepped:Connect(function()
+    if not alive() or not (env.AutoFarmNearest or env.AutoRaid) then return end
+    local char = player.Character
+    if not char then return end
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then p.CanCollide = false end
+    end
+end)
+
+-- Anti-AFK
+env.VOIDX_IDLE = player.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- Attack loop
 task.spawn(function()
     while alive() do
-        if combatMode() and target and isAlive(target) then
-            pcall(equipMelee)
-            pcall(killAura)
+        if (env.AutoFarmNearest or env.AutoRaid) and isAlive(target) then
+            safe("equip", equipMelee)
+            safe("attack", killAura)
         end
         RunService.Heartbeat:Wait()
     end
 end)
 
+-- Raid loop
 task.spawn(function()
     while alive() do
         task.wait(0.5)
         if env.AutoRaid then
-            pcall(function()
-                if not raidActive then
+            safe("raid", function()
+                if not inRaid() then
                     target = nil
                     if not hasChip() then
-                        setStatus("Buying chip (" .. RAID_TYPE .. ")")
+                        setStatus("Buying chip: " .. RAID_TYPES[raidIndex])
                         buyChip()
                         task.wait(1.5)
                     end
                     if hasChip() then
                         setStatus("Starting raid")
-                        startRaid()
-                        task.wait(3)
+                        local pressed = startRaid()
+                        for _ = 1, 12 do
+                            if inRaid() then break end
+                            task.wait(0.5)
+                        end
+                        if not inRaid() then
+                            setStatus(pressed and "Raid didn't start, retrying" or "Raid button not found")
+                            task.wait(2)
+                        end
                     else
-                        setStatus("No chip, buy failed")
+                        setStatus("No chip (buy failed)")
+                        task.wait(3)
                     end
                 else
                     local isl, num = currentIsland()
                     setStatus("Raid: island " .. tostring(num or "?") .. "/5")
-                    if not findNearestMob(RAID_RADIUS) then
+                    if not findNearestMob(CFG.RAID_RADIUS) then
                         local myRoot = getRoot(player.Character)
                         if isl and myRoot then
-                            local cf = isl:IsA("BasePart") and isl.CFrame
-                                or (isl:IsA("Model") and isl:GetPivot())
+                            local cf = isl:IsA("BasePart") and isl.CFrame or (isl:IsA("Model") and isl:GetPivot())
                             if cf then
-                                myRoot.CFrame = cf + Vector3.new(0, 30, 0)
+                                myRoot.CFrame = cf + Vector3.new(0, CFG.HEIGHT_RAID, 0)
+                                task.wait(1)
                             end
                         end
                     end
@@ -793,21 +572,3 @@ task.spawn(function()
         end
     end
 end)
-
--- ============ CLEANUP ============
-env.VOIDX_CLEANUP = function()
-    env.VOIDX_TOKEN = nil
-    env.AutoFarmNearest = false
-    env.AutoRaid = false
-    env.AutoReroll = false
-    capturing = false
-    aimOn, loopOn = false, false
-    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
-    if env.VOIDX_HB then pcall(function() env.VOIDX_HB:Disconnect() end) end
-    if circle then pcall(function() circle:Remove() end) end
-    if circleGui then pcall(function() circleGui:Destroy() end) end
-    pcall(function() gui:Destroy() end)
-    env.VOIDX_AIM, env.VOIDX_LOOP, env.VOIDX_REROLL = nil, nil, nil
-end
-
-if statusText == "Loading..." and CommF then setStatus("Idle") end
